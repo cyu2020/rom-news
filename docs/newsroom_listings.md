@@ -8,14 +8,14 @@ The `id` field on a source row selects a parser. The internal map is `_parser_fo
 
 | `sources.json` `id` | Parser function | Notes |
 |---------------------|-----------------|-------|
-| `physicsx` | `parse_physicsx_newsroom` | Listing HTML from source `url` |
-| `neural-concept` | `parse_neural_concept_press` | Press releases index (`/press-releases`) |
+| `physicsx` | `parse_physicsx_newsroom` | Dated resource rows at `/resources`, using `data-slug` |
+| `neural-concept` | `parse_neural_concept_press` | Press releases index (`/newsroom/press-releases`) with RSS fallback |
 | `emmi-ai` | `parse_emmi_news` | Default branch for `emmi` |
 | `siemens` | `parse_siemens_news_sitemap` | Fetches fixed `news.siemens.com` en-us sitemap (not `url` body) |
-| `p1-ai` | `parse_p1_ai_homepage` | Press links from `p-1.ai` homepage |
-| `luminary` | `parse_luminary_press_resources` | Press cards on `luminary.ai/resources` |
+| `p1-ai` | `parse_p1_ai_homepage` | Press links from `p-1.ai/content/` |
+| `luminary` | `structured_rows` | JSON-LD on `luminary.ai/newsroom/` with legacy press card support |
 | `vinci4d` | `parse_vinci_wp_posts` | WordPress REST API (`/wp-json/wp/v2/posts`) — Blog/News posts with publish dates; mirrors `akselos`. HTML listing (`getvinci.ai/news`→`/blog`) is behind Cloudflare challenges/403 from some robot IPs, so the API is used instead |
-| `akselos` | `parse_akselos_wp_posts` | WordPress REST API (`/wp-json/wp/v2/posts`) — complete Blogs+In-the-news list with publish dates, not the category-filtered listing page |
+| `akselos` | `feed_rows` | Public WordPress feed, then paginated REST API for missing or older coverage |
 
 Newsroom discovery first attaches the article's `og:description`/meta description. After date filtering, merging, and seen-URL exclusion, both newsroom and RSS industry hits are enriched with article bodies by `industry_articles.py` before relevance scoring. Retrieval is best-effort with six workers and a 15-second request timeout. The extractor prefers article-content containers, then `article` or `main`, excluding navigation, headers, footers, scripts, hidden content, and sidebars. Responses above 2 MB are rejected and extracted text is capped at 24,000 characters. If retrieval or extraction fails, the discovery excerpt is retained and the reason is recorded in the audit's `industry_enrichment` field.
 
@@ -31,3 +31,30 @@ Unknown or missing `id` with `newsroom_listing: true` produces an error entry in
 4. **Configure** `sources.json`: `newsroom_listing: true`, `id`, and a valid `url` (unless the parser uses a fixed sitemap URL like Siemens).
 
 No changes to `topic.json` are required for a new newsroom parser.
+
+
+## Weekly source health
+
+The weekly workflow writes discovery metrics to the search artifact, under
+`rss.per_source` and `newsroom.per_source`. Compare candidate counts, dated
+counts, and in-window counts in the Actions summary. A quiet week with dated
+items is healthy. A source older than 90 days or an empty industry topic
+filter produces a warning.
+
+A separate **source-health** job fails for fetch errors, zero candidates, at
+least half missing dates, fallback use, or counts below 30% of the historical
+median. It also fails if monitoring cannot run. GitHub Actions notification
+preferences govern delivery. **Check the publish job before retrying** since
+a health alert can accompany a successful send.
+
+Scheduled runs cache at most eight healthy weekly counts per source in
+`.rom-newsletter/source-health.json`. Manual runs leave history unchanged.
+The first healthy observation seeds the baseline. Cache eviction resets it.
+
+If primary discovery fails or yields no links, newsroom collectors try applicable
+alternatives. These include same-site JSON-LD articles, Neural Concept's feed,
+Akselos's API, and article links on PhysicsX and Emmi AI. Luminary, Vinci4D
+and Akselos also have path-restricted sitemap fallbacks. These inspect at most
+20 article pages, prioritizing recent modifications. The fallback never treats
+sitemap modification time as publication time. Coverage can be incomplete,
+especially for historical issues. An alert still fires when recovery succeeds.

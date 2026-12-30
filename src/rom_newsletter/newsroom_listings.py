@@ -13,11 +13,13 @@ import re
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from html import unescape
 from typing import Any
 from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
 
+from rom_newsletter.discovery import SITEMAPS, article_links, feed_rows, sitemap_rows, structured_rows
 from rom_newsletter.page_dates import extract_published_datetime, parse_datetime_string
 from rom_newsletter.search import SearchHit
 from rom_newsletter.sources import CATEGORY_INDUSTRY, Source
@@ -114,32 +116,44 @@ def parse_physicsx_newsroom(html: str, listing_url: str) -> list[tuple[str, str,
     out: list[tuple[str, str, datetime | None]] = []
     seen: set[str] = set()
     for block in html.split("w-dyn-item"):
-        m = re.search(r'href="(/newsroom/[^"]+)"', block)
-        if not m:
-            continue
-        path = m.group(1)
+        # Resource rows use placeholder links. Featured cards repeat these
+        # slugs with inconsistent date formats, so use the dated list only.
+        if "data-news-row" in block:
+            slug = re.search(r'data-slug="([a-zA-Z0-9_-]+)"', block)
+            if not slug:
+                continue
+            path = "/resources/" + slug.group(1)
+        else:
+            m = re.search(r'href="(/newsroom/[^"]+)"', block)
+            if not m:
+                continue
+            path = m.group(1)
         if path.rstrip("/") == "/newsroom":
             continue
         url = urljoin(base, path)
         if url in seen:
             continue
         seen.add(url)
-        tm = re.search(r'class="news-item-title"[^>]*>([^<]+)</div>', block)
-        dm = re.search(r'class="news-item-date"[^>]*>([^<]+)</div>', block)
-        title = tm.group(1).strip() if tm else path.rsplit("/", 1)[-1].replace("-", " ")
+        tm = re.search(r'class="(?:news-item-title|px-news-title)"[^>]*>([^<]+)<', block)
+        dm = re.search(r'class="(?:news-item-date|px-news-date)"[^>]*>([^<]+)</div>', block)
+        title = unescape(tm.group(1).strip()) if tm else path.rsplit("/", 1)[-1].replace("-", " ")
         dt = _parse_physicsx_listing_date(dm.group(1)) if dm else None
         out.append((url, title, dt))
     return out
 
 
 def parse_neural_concept_press(html: str) -> list[tuple[str, str, datetime | None]]:
-    """Press-releases index at ``https://www.neuralconcept.com/press-releases``.
-
-    Each card renders ``n-blog_card-category`` (the publish date "July 1, 2026"),
-    ``n-blog_card-title`` and an ``n-blog_card-link`` to ``/press-release/<slug>/``.
-    The calendar date is on the listing, so no per-article fetch is needed.
-    """
+    """WordPress collection cards, with support for older Webflow listings."""
     base = "https://www.neuralconcept.com"
+    cards = {}
+    for block in re.findall(r"<article\b.*?</article>", html, re.S):
+        link = re.search(r'href="(?:https://www\.neuralconcept\.com)?(/press-release/[^"]+)">([^<]+)', block)
+        if link:
+            date = re.search(r'<time[^>]+datetime="([^"]+)"', block)
+            url = urljoin(base, link[1])
+            cards[url] = (url, unescape(link[2].strip()), parse_datetime_string(date[1]) if date else None)
+    if cards:
+        return list(cards.values())
     out: list[tuple[str, str, datetime | None]] = []
     seen: set[str] = set()
     for block in html.split("w-dyn-item"):
@@ -215,18 +229,10 @@ def _p1_press_url(url: str) -> bool:
         if p.scheme not in ("http", "https"):
             return False
         h = (p.netloc or "").lower()
-        path = p.path or ""
-        if "linkedin.com" in h:
-            return False
-        if "businesswire.com" in h:
-            return True
-        if "fortune.com" in h:
-            return True
-        if "arxiv.org" in h and "/abs/" in path:
-            return True
-        if "corememory.com" in h and "/p/" in path:
-            return True
-        return False
+        return h.removeprefix("www.") in {
+            "businesswire.com", "globenewswire.com", "fortune.com", "forbes.com",
+            "blogs.nvidia.com", "corememory.com",
+        }
     except ValueError:
         return False
 
@@ -242,19 +248,17 @@ def _p1_title_placeholder(url: str) -> str:
         return url
 
 
-def parse_p1_ai_homepage(html: str) -> list[tuple[str, str, None]]:
-    """Curated press links on ``https://p-1.ai/`` (no dedicated ``/news`` section)."""
-    out: list[tuple[str, str, None]] = []
-    seen: set[str] = set()
-    for m in re.finditer(r'href="(https?://[^"]+)"', html):
-        url = m.group(1).strip()
-        if not _p1_press_url(url):
+def parse_p1_ai_homepage(html: str) -> list[tuple[str, str, datetime | None]]:
+    """P-1's content page links directly to external coverage."""
+    rows = {}
+    for m in re.finditer(r'href="(https?://[^"]+)"[^>]*>([^<]*)', html):
+        url = m[1].split("#")[0]
+        if url in rows or not _p1_press_url(url):
             continue
-        if url in seen:
-            continue
-        seen.add(url)
-        out.append((url, _p1_title_placeholder(url), None))
-    return out
+        stamp = re.search(r"/(20[0-9]{2}/[0-9]{2}/[0-9]{2})/", urlparse(url).path)
+        date = parse_datetime_string(stamp[1].replace("/", "-")) if stamp else None
+        rows[url] = (url, unescape(m[2].strip()) or _p1_title_placeholder(url), date)
+    return list(rows.values())
 
 
 def parse_emmi_news(html: str) -> list[tuple[str, str, None]]:
@@ -558,7 +562,7 @@ def fetch_newsroom_hits(
         tuple[Source, str, str, str, datetime | None]
     ] = []  # src, keyword, url, title, listing_dt or None
     errors: list[dict[str, str]] = []
-    per_source_counts: dict[str, dict[str, int]] = {}
+    per_source_counts: dict[str, dict[str, Any]] = {}
 
     for s in sources:
         if not s.newsroom_listing:
@@ -576,92 +580,77 @@ def fetch_newsroom_hits(
             )
             continue
         key = s.id or s.label
+        listing = ""
+        candidates = []
+        fallback = None
         try:
             if pid == "siemens":
-                fetched = _fetch_html(SIEMENS_NEWS_SITEMAP_URL, timeout)
-            elif pid == "akselos":
-                fetched = _fetch_akselos_wp_posts(timeout)
+                candidates = parse_siemens_news_sitemap(_fetch_html(SIEMENS_NEWS_SITEMAP_URL, timeout))
             elif pid == "vinci":
-                # Two content types: WP API posts (blog, dated/titled) + WP API news
-                # (press releases under /news/; exposed at /wp-json/wp/v2/news, not /posts).
-                # Both are JSON API, so no HTML scrape and no Cloudflare wall.
-                fetched = {"wp": [], "news": [], "wp_error": None, "news_error": None}
-                try:
-                    fetched["wp"] = _fetch_vinci_wp_posts(timeout)
-                except (httpx.HTTPError, OSError) as e:
-                    fetched["wp_error"] = str(e)
-                try:
-                    fetched["news"] = _fetch_vinci_wp_news(timeout)
-                except (httpx.HTTPError, OSError) as e:
-                    fetched["news_error"] = str(e)
+                by_url = {}
+                for endpoint, fetch in ((VINCI_WP_POSTS_URL, _fetch_vinci_wp_posts),
+                                        (VINCI_WP_NEWS_URL, _fetch_vinci_wp_news)):
+                    try:
+                        for row in parse_vinci_wp_posts(fetch(timeout)):
+                            by_url.setdefault(row[0], row)
+                    except (httpx.HTTPError, OSError, ValueError) as e:
+                        errors.append({"id": key, "url": endpoint, "error": str(e)})
+                candidates = list(by_url.values())
             else:
-                fetched = _fetch_html(s.url, timeout)
-        except (httpx.HTTPError, OSError) as e:
-            errors.append(
-                {
-                    "id": key,
-                    "url": (
-                        SIEMENS_NEWS_SITEMAP_URL
-                        if pid == "siemens"
-                        else AKSELOS_WP_POSTS_URL
-                        if pid == "akselos"
-                        else VINCI_WP_POSTS_URL
-                        if pid == "vinci"
-                        else s.url
-                    ),
-                    "error": str(e),
-                }
-            )
-            continue
+                listing = _fetch_html(s.url, timeout)
+                if pid == "physicsx":
+                    candidates = parse_physicsx_newsroom(listing, s.url)
+                elif pid == "neural_concept":
+                    candidates = parse_neural_concept_press(listing)
+                elif pid == "p1_ai":
+                    candidates = parse_p1_ai_homepage(listing)
+                elif pid == "luminary":
+                    candidates = structured_rows(listing, s.url) or parse_luminary_press_resources(listing, s.url)
+                elif pid == "akselos":
+                    candidates = feed_rows(listing, s.url)
+                    # The public feed is short. Retain paginated archive coverage.
+                    if candidates and start_utc < min(row[2] for row in candidates):
+                        archive = parse_akselos_wp_posts(_fetch_akselos_wp_posts(timeout))
+                        if archive:
+                            candidates = archive
+                else:
+                    candidates = parse_emmi_news(listing)
+        except (httpx.HTTPError, OSError, ValueError, ET.ParseError) as e:
+            errors.append({"id": key, "url": s.url, "error": str(e)})
 
-        if pid == "physicsx":
-            candidates = parse_physicsx_newsroom(fetched, s.url)
-        elif pid == "neural_concept":
-            candidates = parse_neural_concept_press(fetched)
-        elif pid == "siemens":
-            candidates = parse_siemens_news_sitemap(fetched)
-        elif pid == "p1_ai":
-            candidates = parse_p1_ai_homepage(fetched)
-        elif pid == "luminary":
-            candidates = parse_luminary_press_resources(fetched, s.url)
-        elif pid == "vinci":
-            wp = parse_vinci_wp_posts(fetched["wp"])
-            nr = parse_vinci_wp_posts(fetched["news"])
-            # Merge; both content types share the same on-site/link/date/title format.
-            by_url: dict[str, tuple[str, str, datetime | None]] = {}
-            for u, t, d in wp:
-                by_url.setdefault(u, (u, t, d))
-            for u, t, d in nr:
-                if u not in by_url:
-                    by_url[u] = (u, t, d)
-            candidates = list(by_url.values())
-            if fetched.get("news_error"):
-                errors.append(
-                    {
-                        "id": key,
-                        "url": VINCI_WP_NEWS_URL,
-                        "error": str(fetched["news_error"])
-                        + " (continuing with WP blog posts only)",
-                    }
-                )
-            if fetched.get("wp_error"):
-                errors.append(
-                    {
-                        "id": key,
-                        "url": VINCI_WP_POSTS_URL,
-                        "error": str(fetched["wp_error"])
-                        + " (continuing with WP news posts only)",
-                    }
-                )
-        elif pid == "akselos":
-            candidates = parse_akselos_wp_posts(fetched)
-        else:
-            candidates = parse_emmi_news(fetched)
+        if not candidates and listing:
+            candidates = structured_rows(listing, s.url)
+            if candidates:
+                fallback = "JSON-LD"
+        if not candidates and pid in ("neural_concept", "akselos"):
+            try:
+                if pid == "neural_concept":
+                    fallback = "RSS"
+                    candidates = feed_rows(_fetch_html(s.url.rstrip("/") + "/feed", timeout), s.url)
+                else:
+                    fallback = "WordPress"
+                    candidates = parse_akselos_wp_posts(_fetch_akselos_wp_posts(timeout))
+            except (httpx.HTTPError, OSError, ValueError, ET.ParseError) as e:
+                errors.append({"id": key, "error": str(e)})
+        if not candidates and listing and key in ("physicsx", "emmi-ai"):
+            candidates = article_links(listing, s.url, key)
+            if candidates:
+                fallback = "article links"
+        if not candidates and key in SITEMAPS:
+            fallback = "sitemap"
+            path, pattern = SITEMAPS[key]
+            endpoint = urljoin(s.url, path)
+            try:
+                candidates = sitemap_rows(_fetch_html(endpoint, timeout), s.url, pattern)
+            except (httpx.HTTPError, OSError, ValueError, ET.ParseError) as e:
+                errors.append({"id": key, "url": endpoint, "error": str(e)})
         kw = f"newsroom:{pid}"
         n_raw = len(candidates)
         for url, title, listing_dt in candidates:
             pending.append((s, kw, url, title, listing_dt))
-        per_source_counts[key] = {"listing_candidates": n_raw}
+        per_source_counts[key] = {
+            "listing_candidates": n_raw, "dated": 0, "in_window": 0, "fallback": fallback,
+        }
 
     # Fetch article HTML only when listing did not include a calendar date
     need_fetch: list[tuple[int, str]] = []
@@ -682,9 +671,14 @@ def fetch_newsroom_hits(
             idx, article_url = item
             try:
                 html = _fetch_html(article_url, timeout)
+                date = extract_published_datetime(html)
+                if pending[idx][0].id == "physicsx":
+                    stamp = re.search(r">Date</div>\s*<div[^>]*>([0-9/]+)<", html)
+                    if stamp:
+                        date = _parse_dmy_slash(stamp[1]) or date
                 return (
                     idx,
-                    extract_published_datetime(html),
+                    date,
                     _article_title_from_html(html),
                     _article_description_from_html(html),
                 )
@@ -712,9 +706,13 @@ def fetch_newsroom_hits(
         if dt is None:
             dropped_no_date += 1
             continue
+        stats = per_source_counts[s.id or s.label]
+        stats["dated"] += 1
+        stats["latest"] = max(stats.get("latest", ""), dt.date().isoformat())
         if not (start_utc <= dt <= end_utc):
             dropped_outside += 1
             continue
+        stats["in_window"] += 1
         in_window_rows.append((i, s, kw, url, title, listing_dt, dt))
 
     # Enrich in-window hits with an article description so the theme filter scores on real

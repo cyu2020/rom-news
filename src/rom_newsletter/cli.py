@@ -282,17 +282,20 @@ def main(argv: list[str] | None = None) -> None:
     if not args.no_rss:
         t_rss = time.perf_counter()
         feed_entries = _collect_feed_entries(sources)
+        feed_stats = {}
         rss_hits, rss_errors = fetch_rss_hits(
             feed_entries,
             start_utc,
             end_utc,
             allowed_feed_hosts=allow,
+            stats=feed_stats,
             feed_url_category=feed_url_to_category_map(sources),
         )
         rss_ms = _elapsed_ms(t_rss)
         rss_meta = {
             "hit_count": len(rss_hits),
             "errors": rss_errors,
+            "per_source": feed_stats,
             "feeds": [{"url": u, "extra_feed_hosts": sorted(eh)} for u, eh in feed_entries],
         }
 

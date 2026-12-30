@@ -36,7 +36,7 @@
     {
       "id": "physicsx",
       "label": "PhysicsX",
-      "url": "https://www.physicsx.ai/newsroom",
+      "url": "https://www.physicsx.ai/resources",
       "category": "industry",
       "kind": "generic",
       "newsroom_listing": true
@@ -44,7 +44,7 @@
     {
       "id": "neural-concept",
       "label": "Neural Concept",
-      "url": "https://www.neuralconcept.com/press-releases",
+      "url": "https://www.neuralconcept.com/newsroom/press-releases",
       "category": "industry",
       "kind": "generic",
       "newsroom_listing": true
@@ -60,7 +60,7 @@
     {
       "id": "p1-ai",
       "label": "P-1 AI",
-      "url": "https://p-1.ai/",
+      "url": "https://p-1.ai/content/",
       "category": "industry",
       "kind": "generic",
       "newsroom_listing": true
@@ -68,7 +68,7 @@
     {
       "id": "luminary",
       "label": "Luminary",
-      "url": "https://luminary.ai/resources/?filter=Press",
+      "url": "https://luminary.ai/newsroom/",
       "category": "industry",
       "kind": "generic",
       "newsroom_listing": true
@@ -84,7 +84,7 @@
     {
       "id": "akselos",
       "label": "Akselos",
-      "url": "https://akselos.com/resources/?sort=relevance&category=1",
+      "url": "https://akselos.com/feed/",
       "category": "industry",
       "kind": "generic",
       "newsroom_listing": true

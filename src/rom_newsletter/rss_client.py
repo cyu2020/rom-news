@@ -128,6 +128,7 @@ def fetch_rss_hits(
     allowed_feed_hosts: frozenset[str],
     feed_url_category: dict[str, str] | None = None,
     timeout: float = 45.0,
+    stats: dict | None = None,
 ) -> tuple[list[SearchHit], list[dict[str, Any]]]:
     """Fetch RSS/Atom feeds and keep items whose published time falls in [start, end] UTC.
 
@@ -144,6 +145,9 @@ def fetch_rss_hits(
     seen: set[str] = set()
     with httpx.Client(timeout=timeout, follow_redirects=True) as client:
         for feed_url, extra_hosts in feed_entries:
+            row = {"listing_candidates": 0, "dated": 0, "in_window": 0}
+            if stats is not None:
+                stats[feed_url] = row
             if not _feed_allowed(
                 feed_url, sources_hosts=allowed_feed_hosts, extra_hosts=extra_hosts
             ):
@@ -167,11 +171,15 @@ def fetch_rss_hits(
                 if pair[0] is None:
                     continue
                 hit, pub_dt = pair
+                row["listing_candidates"] += 1
                 if pub_dt is not None:
+                    row["dated"] += 1
+                    row["latest"] = max(row.get("latest", ""), pub_dt.date().isoformat())
                     if not (start <= pub_dt <= end):
                         continue
                 else:
                     continue
+                row["in_window"] += 1
                 if hit.url in seen:
                     continue
                 seen.add(hit.url)
